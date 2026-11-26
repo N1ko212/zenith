@@ -1,11 +1,11 @@
 <#
   ZENITH - Windows Optimization Suite
   Uruchomienie lokalne:  powershell -ExecutionPolicy Bypass -File .\ZENITH.ps1
-  Uruchomienie z sieci:  irm https://raw.githubusercontent.com/N1ko212/zenith/main/ZENITH.ps1 | iex
+  Uruchomienie z sieci:  irm https://raw.githubusercontent.com/TWOJ_LOGIN/TWOJE_REPO/main/ZENITH.ps1 | iex
   (ustaw $ScriptUrl poniżej na swój adres, żeby auto-podniesienie uprawnień działało przy iex)
 #>
 
-$ScriptUrl = 'https://raw.githubusercontent.com/TWOJ_LOGIN/TWOJE_REPO/main/ZENITH.ps1'
+$ScriptUrl = 'https://raw.githubusercontent.com/N1ko212/zenith/main/ZENITH.ps1'
 
 # ───────────────────────── Uprawnienia administratora ─────────────────────────
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -45,21 +45,30 @@ function Start-Console($cmd) { Start-Process powershell -ArgumentList '-NoProfil
 
 # ───────────────────────── Wykrywanie sprzętu ─────────────────────────
 $Hw = [ordered]@{ Cpu = '?'; Gpu = '?'; Ram = 0; Ssd = $true; Hdd = $false; Laptop = $false; Os = '?'; Win11 = $false }
-function Get-Hardware {
-    try { $Hw.Cpu = (Get-CimInstance Win32_Processor | Select-Object -First 1).Name.Trim() } catch {}
-    try { $Hw.Gpu = (Get-CimInstance Win32_VideoController | Where-Object { $_.Name -notmatch 'Basic|Remote|Virtual' } | Select-Object -ExpandProperty Name) -join ', ' } catch {}
-    try { $Hw.Ram = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB) } catch {}
-    try { $Hw.Laptop = $null -ne (Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue) } catch {}
-    try {
-        $os = Get-CimInstance Win32_OperatingSystem
-        $Hw.Os = $os.Caption; $Hw.Win11 = ([int]$os.BuildNumber -ge 22000)
-    } catch {}
+function Invoke-Background([scriptblock]$Script) {
+    $ps = [powershell]::Create()
+    $null = $ps.AddScript($Script)
+    $h = $ps.BeginInvoke()
+    while (-not $h.IsCompleted) { Pump; Start-Sleep -Milliseconds 15 }
+    try { $out = $ps.EndInvoke($h) } catch { $out = $null }
+    $ps.Dispose()
+    return $out
+}
+$HwDetect = {
+    $r = @{ Cpu = '?'; Gpu = '?'; Ram = 0; Ssd = $true; Hdd = $false; Laptop = $false; Os = '?'; Win11 = $false }
+    try { $r.Cpu = (Get-CimInstance Win32_Processor | Select-Object -First 1).Name.Trim() } catch {}
+    try { $r.Gpu = (Get-CimInstance Win32_VideoController | Where-Object { $_.Name -notmatch 'Basic|Remote|Virtual' } | Select-Object -ExpandProperty Name) -join ', ' } catch {}
+    try { $r.Ram = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB) } catch {}
+    try { $r.Laptop = $null -ne (Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue) } catch {}
+    try { $os = Get-CimInstance Win32_OperatingSystem; $r.Os = $os.Caption; $r.Win11 = ([int]$os.BuildNumber -ge 22000) } catch {}
     try {
         $disk = Get-Partition -DriveLetter C | Get-Disk
         $pd = Get-PhysicalDisk | Where-Object { "$($_.DeviceId)" -eq "$($disk.Number)" }
-        if ($pd.MediaType -eq 'HDD') { $Hw.Hdd = $true; $Hw.Ssd = $false }
+        if ($pd.MediaType -eq 'HDD') { $r.Hdd = $true; $r.Ssd = $false }
     } catch {}
+    [pscustomobject]$r
 }
+$AdaptersData = @()
 
 # ───────────────────────── Animacja startowa ─────────────────────────
 $splashXaml = @'
@@ -129,9 +138,9 @@ function Show-Splash {
 
     $steps = @(
         @('Sprawdzanie uprawnień administratora...', { Start-Sleep -Milliseconds 120 }),
-        @('Skanowanie procesora i pamięci RAM...',    { Get-Hardware }),
+        @('Skanowanie procesora i pamięci RAM...',    { $x = @(Invoke-Background $HwDetect)[0]; if ($x) { foreach ($k in @($Hw.Keys)) { $Hw[$k] = $x.$k } } }),
         @('Wykrywanie karty graficznej i dysków...',  { Start-Sleep -Milliseconds 200 }),
-        @('Analiza kart sieciowych...',               { $script:Adapters = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue) }),
+        @('Analiza kart sieciowych...',               { $script:AdaptersData = @(Invoke-Background { Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Select-Object Name, Status, InterfaceDescription, LinkSpeed, FullDuplex, InterfaceGuid }) }),
         @('Ładowanie bazy tweaków...',                { Start-Sleep -Milliseconds 250 }),
         @('Przygotowywanie interfejsu...',            { Start-Sleep -Milliseconds 250 })
     )
@@ -618,7 +627,7 @@ $BtnUndo.Add_Click({
 'Bez zmian', 'Cloudflare (1.1.1.1)', 'Google (8.8.8.8)', 'Quad9 (9.9.9.9)', 'Automatyczny (DHCP)' | ForEach-Object { $CmbDns.Items.Add($_) | Out-Null }
 $CmbSpeed.SelectedIndex = 0; $CmbDns.SelectedIndex = 0
 
-$ads = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue)
+$ads = @($AdaptersData)
 foreach ($a in $ads) { $CmbAdapter.Items.Add($a.Name) | Out-Null }
 $up = $ads | Where-Object Status -eq 'Up' | Select-Object -First 1
 if ($up) { $CmbAdapter.SelectedItem = $up.Name } elseif ($CmbAdapter.Items.Count) { $CmbAdapter.SelectedIndex = 0 }
@@ -628,7 +637,7 @@ $CmbAdapter.Add_SelectionChanged({
     if ($a) { $TxtAdapter.Text = "$($a.InterfaceDescription)  |  Status: $($a.Status)  |  Prędkość: $($a.LinkSpeed)  |  Full duplex: $($a.FullDuplex)" }
 })
 if ($CmbAdapter.SelectedItem) {
-    $a0 = Get-NetAdapter -Name $CmbAdapter.SelectedItem
+    $a0 = $ads | Where-Object Name -eq $CmbAdapter.SelectedItem | Select-Object -First 1
     $TxtAdapter.Text = "$($a0.InterfaceDescription)  |  Status: $($a0.Status)  |  Prędkość: $($a0.LinkSpeed)  |  Full duplex: $($a0.FullDuplex)"
 }
 
