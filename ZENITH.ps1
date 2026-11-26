@@ -116,54 +116,88 @@ $splashXaml = @'
 </Window>
 '@
 
-function Show-Splash {
-    $w = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader ([xml]$splashXaml)))
-    $arc1 = $w.FindName('Arc1'); $arc2 = $w.FindName('Arc2'); $title = $w.FindName('Title')
-    $sub = $w.FindName('Sub'); $status = $w.FindName('Status'); $bar = $w.FindName('Bar')
-    $w.Show()
-    $w.BeginAnimation([Windows.Window]::OpacityProperty, (New-Anim 0 1 0.5))
+$sync = [hashtable]::Synchronized(@{ Status = 'Start...'; Progress = 0.0; Done = $false; Closed = $false; Ready = $false; Xaml = $splashXaml })
 
-    $r1 = New-Anim 0 360 1.4; $r1.RepeatBehavior = [Windows.Media.Animation.RepeatBehavior]::Forever
-    $r2 = New-Anim 360 0 2.2; $r2.RepeatBehavior = [Windows.Media.Animation.RepeatBehavior]::Forever
-    $r1.EasingFunction = $null; $r2.EasingFunction = $null
-    $arc1.RenderTransform.BeginAnimation([Windows.Media.RotateTransform]::AngleProperty, $r1)
-    $arc2.RenderTransform.BeginAnimation([Windows.Media.RotateTransform]::AngleProperty, $r2)
+function Start-Splash {
+    $rs = [runspacefactory]::CreateRunspace()
+    $rs.ApartmentState = 'STA'; $rs.ThreadOptions = 'ReuseThread'; $rs.Open()
+    $rs.SessionStateProxy.SetVariable('sync', $sync)
+    $script:SplashPs = [powershell]::Create()
+    $script:SplashPs.Runspace = $rs
+    $null = $script:SplashPs.AddScript({
+        Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
+        function New-Anim($from, $to, $sec, $delay = 0) {
+            $a = New-Object Windows.Media.Animation.DoubleAnimation
+            $a.From = $from; $a.To = $to
+            $a.Duration = New-Object Windows.Duration ([TimeSpan]::FromSeconds($sec))
+            $a.BeginTime = [TimeSpan]::FromMilliseconds($delay)
+            $a.EasingFunction = New-Object Windows.Media.Animation.CubicEase
+            return $a
+        }
+        $w = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader ([xml]$sync.Xaml)))
+        $arc1 = $w.FindName('Arc1'); $arc2 = $w.FindName('Arc2'); $title = $w.FindName('Title')
+        $sub = $w.FindName('Sub'); $status = $w.FindName('Status'); $bar = $w.FindName('Bar')
 
-    Wait-Ui 250
-    $title.BeginAnimation([Windows.UIElement]::OpacityProperty, (New-Anim 0 1 0.7))
-    $title.RenderTransform.BeginAnimation([Windows.Media.ScaleTransform]::ScaleXProperty, (New-Anim 0.7 1 0.8))
-    $title.RenderTransform.BeginAnimation([Windows.Media.ScaleTransform]::ScaleYProperty, (New-Anim 0.7 1 0.8))
-    Wait-Ui 350
-    $sub.BeginAnimation([Windows.UIElement]::OpacityProperty, (New-Anim 0 1 0.6))
+        $r1 = New-Anim 0 360 1.4; $r1.RepeatBehavior = [Windows.Media.Animation.RepeatBehavior]::Forever; $r1.EasingFunction = $null
+        $r2 = New-Anim 360 0 2.2; $r2.RepeatBehavior = [Windows.Media.Animation.RepeatBehavior]::Forever; $r2.EasingFunction = $null
+        $arc1.RenderTransform.BeginAnimation([Windows.Media.RotateTransform]::AngleProperty, $r1)
+        $arc2.RenderTransform.BeginAnimation([Windows.Media.RotateTransform]::AngleProperty, $r2)
+        $w.BeginAnimation([Windows.Window]::OpacityProperty, (New-Anim 0 1 0.5))
+        $title.BeginAnimation([Windows.UIElement]::OpacityProperty, (New-Anim 0 1 0.7 250))
+        $title.RenderTransform.BeginAnimation([Windows.Media.ScaleTransform]::ScaleXProperty, (New-Anim 0.7 1 0.8 250))
+        $title.RenderTransform.BeginAnimation([Windows.Media.ScaleTransform]::ScaleYProperty, (New-Anim 0.7 1 0.8 250))
+        $sub.BeginAnimation([Windows.UIElement]::OpacityProperty, (New-Anim 0 1 0.6 600))
 
-    $steps = @(
-        @('Sprawdzanie uprawnień administratora...', { Start-Sleep -Milliseconds 120 }),
-        @('Skanowanie procesora i pamięci RAM...',    { $x = @(Invoke-Background $HwDetect)[0]; if ($x) { foreach ($k in @($Hw.Keys)) { $Hw[$k] = $x.$k } } }),
-        @('Wykrywanie karty graficznej i dysków...',  { Start-Sleep -Milliseconds 200 }),
-        @('Analiza kart sieciowych...',               { $script:AdaptersData = @(Invoke-Background { Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Select-Object Name, Status, InterfaceDescription, LinkSpeed, FullDuplex, InterfaceGuid }) }),
-        @('Ładowanie bazy tweaków...',                { Start-Sleep -Milliseconds 250 }),
-        @('Przygotowywanie interfejsu...',            { Start-Sleep -Milliseconds 250 })
-    )
-    $i = 0
-    foreach ($s in $steps) {
-        $i++
-        $status.Text = $s[0]
-        $bar.BeginAnimation([Windows.FrameworkElement]::WidthProperty, (New-Anim $bar.ActualWidth (440 * $i / $steps.Count) 0.45))
-        Pump
-        & $s[1]
-        Wait-Ui 380
-    }
-    $status.Text = 'Gotowe.'
-    Wait-Ui 350
-    $fade = New-Anim 1 0 0.45
-    $fade.Add_Completed({ $w.Close() })
-    $w.BeginAnimation([Windows.Window]::OpacityProperty, $fade)
-    Wait-Ui 520
+        $state = @{ Fading = $false; LastProg = -1.0 }
+        $timer = New-Object Windows.Threading.DispatcherTimer
+        $timer.Interval = [TimeSpan]::FromMilliseconds(40)
+        $timer.Add_Tick({
+            $status.Text = $sync.Status
+            if ($sync.Progress -ne $state.LastProg) {
+                $state.LastProg = $sync.Progress
+                $bar.BeginAnimation([Windows.FrameworkElement]::WidthProperty, (New-Anim $bar.ActualWidth (440 * $sync.Progress) 0.4))
+            }
+            if ($sync.Done -and -not $state.Fading) {
+                $state.Fading = $true
+                $f = New-Anim 1 0 0.45
+                $f.Add_Completed({ $sync.Closed = $true; $w.Close(); [Windows.Threading.Dispatcher]::CurrentDispatcher.InvokeShutdown() })
+                $w.BeginAnimation([Windows.Window]::OpacityProperty, $f)
+            }
+        })
+        $timer.Start()
+        $w.Show()
+        $sync.Ready = $true
+        [Windows.Threading.Dispatcher]::Run()
+    })
+    $script:SplashHandle = $script:SplashPs.BeginInvoke()
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while (-not $sync.Ready -and $sw.ElapsedMilliseconds -lt 5000) { Start-Sleep -Milliseconds 20 }
 }
-Show-Splash
+function Set-Splash($text, $progress) { $sync.Status = $text; $sync.Progress = [double]$progress }
+function Stop-Splash {
+    Set-Splash 'Gotowe.' 1.0
+    Start-Sleep -Milliseconds 450
+    $sync.Done = $true
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while (-not $sync.Closed -and $sw.ElapsedMilliseconds -lt 3000) { Start-Sleep -Milliseconds 20 }
+    try { $script:SplashPs.Stop() } catch {}
+    try { $script:SplashPs.Dispose() } catch {}
+}
+
+Start-Splash
+Set-Splash 'Sprawdzanie uprawnień administratora...' 0.10; Start-Sleep -Milliseconds 450
+Set-Splash 'Skanowanie procesora i pamięci RAM...' 0.30
+$x = @(& $HwDetect)[0]
+if ($x) { foreach ($k in @($Hw.Keys)) { $Hw[$k] = $x.$k } }
+Start-Sleep -Milliseconds 300
+Set-Splash 'Wykrywanie karty graficznej i dysków...' 0.50; Start-Sleep -Milliseconds 450
+Set-Splash 'Analiza kart sieciowych...' 0.65
+$AdaptersData = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Select-Object Name, Status, InterfaceDescription, LinkSpeed, FullDuplex, InterfaceGuid)
+Start-Sleep -Milliseconds 350
 
 # ───────────────────────── Baza tweaków ─────────────────────────
 # Rec: 1 = zawsze polecany, 0 = nie, 'ssd','hdd','desktop','laptop' = warunkowo
+Set-Splash 'Ładowanie bazy tweaków...' 0.80
 $Tweaks = @()
 function Add-Tweak($Id, $Cat, $Name, $Desc, $Rec, [scriptblock]$Do, [scriptblock]$Undo) {
     $script:Tweaks += [pscustomobject]@{ Id = $Id; Cat = $Cat; Name = $Name; Desc = $Desc; Rec = "$Rec"; Do = $Do; Undo = $Undo }
@@ -546,6 +580,7 @@ $xaml = @'
 </Window>
 '@
 
+Set-Splash 'Przygotowywanie interfejsu...' 0.92
 $win = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader ([xml]$xaml)))
 $names = 'TxtInfo','Tabs','PnlTweaks','CmbAdapter','TxtAdapter','CmbSpeed','ChkEEE','ChkFlow','ChkInt','ChkLso','ChkPwr','ChkNagle','CmbDns','ChkRestartAd','BtnNetApply','BtnNetProps','BtnNetFlush','PnlClean','BtnClean','PnlDebloat','BtnDebloat','PnlApps','BtnInstall','PnlTools','PwdKey','TxtGoal','BtnAI','TxtAI','LogBox','ChkRestore','BtnRec','BtnNone','BtnUndo','BtnApply','Header'
 foreach ($n in $names) { Set-Variable -Name $n -Value $win.FindName($n) }
@@ -833,4 +868,5 @@ $win.Add_ContentRendered({
     $Header.RenderTransform = $tt
     $tt.BeginAnimation([Windows.Media.TranslateTransform]::YProperty, (New-Anim -30 0 0.6))
 })
+Stop-Splash
 $win.ShowDialog() | Out-Null
